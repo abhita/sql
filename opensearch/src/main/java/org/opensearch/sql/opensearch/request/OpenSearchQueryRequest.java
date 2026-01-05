@@ -70,6 +70,7 @@ import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.sql.calcite.plan.LogicalSystemLimit;
+import org.opensearch.sql.calcite.type.ExprIPType;
 import org.opensearch.sql.calcite.type.ExprSqlType;
 import org.opensearch.sql.calcite.utils.CalciteToolsHelper;
 import org.opensearch.sql.calcite.utils.OpenSearchTypeFactory;
@@ -77,6 +78,7 @@ import org.opensearch.sql.executor.OpenSearchTypeSystem;
 import org.opensearch.sql.expression.function.BuiltinFunctionName;
 import org.opensearch.sql.expression.function.PPLBuiltinOperators;
 import org.opensearch.sql.expression.function.udf.datetime.ExtractFunction;
+import org.opensearch.sql.opensearch.client.OpenSearchClient;
 import org.opensearch.sql.opensearch.data.value.OpenSearchExprValueFactory;
 import org.opensearch.sql.opensearch.response.OpenSearchResponse;
 import org.opensearch.sql.opensearch.storage.OpenSearchIndex;
@@ -138,6 +140,10 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
   /** List of includes expected in the response. */
   @EqualsAndHashCode.Exclude @ToString.Exclude private final List<String> includes;
 
+  /** OpenSearch client. */
+  @EqualsAndHashCode.Exclude @ToString.Exclude
+  private final OpenSearchClient client;
+
   @EqualsAndHashCode.Exclude private boolean needClean = true;
 
   /** Indicate the search already done. */
@@ -151,8 +157,14 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
 
   private SearchResponse searchResponse = null;
 
+  /** RelNode tree for pushed-down operations (optional). */
+  @EqualsAndHashCode.Exclude @ToString.Exclude
+  private final org.apache.calcite.rel.RelNode pushedDownRelNodeTree;
+
     private static final Logger LOGGER =
             LogManager.getLogger(OpenSearchQueryRequest.class);
+
+  private final boolean indexOptimized;
 
   /** Constructor of OpenSearchQueryRequest. */
   public OpenSearchQueryRequest(
@@ -170,6 +182,9 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
     sourceBuilder.timeout(DEFAULT_QUERY_TIMEOUT);
     this.exprValueFactory = factory;
     this.includes = includes;
+    this.pushedDownRelNodeTree = null;
+    this.client = null;
+    this.indexOptimized = false;
   }
 
   /** Constructor of OpenSearchQueryRequest. */
@@ -178,10 +193,34 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
       SearchSourceBuilder sourceBuilder,
       OpenSearchExprValueFactory factory,
       List<String> includes) {
+    this(indexName, sourceBuilder, factory, includes, (RelNode) null, false);
+  }
+
+  /** Constructor of OpenSearchQueryRequest with RelNode tree support. */
+  public OpenSearchQueryRequest(
+      IndexName indexName,
+      SearchSourceBuilder sourceBuilder,
+      OpenSearchExprValueFactory factory,
+      List<String> includes,
+      RelNode pushedDownRelNodeTree) {
+    this(indexName, sourceBuilder, factory, includes, pushedDownRelNodeTree, false);
+  }
+
+  /** Constructor of OpenSearchQueryRequest with RelNode tree and index optimization support. */
+  public OpenSearchQueryRequest(
+      IndexName indexName,
+      SearchSourceBuilder sourceBuilder,
+      OpenSearchExprValueFactory factory,
+      List<String> includes,
+      RelNode pushedDownRelNodeTree,
+      boolean indexOptimized) {
     this.indexName = indexName;
     this.sourceBuilder = sourceBuilder;
     this.exprValueFactory = factory;
     this.includes = includes;
+    this.pushedDownRelNodeTree = pushedDownRelNodeTree;
+    this.client = null;
+    this.indexOptimized = indexOptimized;
   }
 
   /** Constructor of OpenSearchQueryRequest with PIT support. */
@@ -192,12 +231,40 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
       List<String> includes,
       TimeValue cursorKeepAlive,
       String pitId) {
+    this(indexName, sourceBuilder, factory, includes, cursorKeepAlive, pitId, null, false);
+  }
+
+  /** Constructor of OpenSearchQueryRequest with PIT and RelNode tree support. */
+  public OpenSearchQueryRequest(
+      IndexName indexName,
+      SearchSourceBuilder sourceBuilder,
+      OpenSearchExprValueFactory factory,
+      List<String> includes,
+      TimeValue cursorKeepAlive,
+      String pitId,
+      RelNode pushedDownRelNodeTree) {
+    this(indexName, sourceBuilder, factory, includes, cursorKeepAlive, pitId, pushedDownRelNodeTree, false);
+  }
+
+  /** Constructor of OpenSearchQueryRequest with PIT, RelNode tree and index optimization support. */
+  public OpenSearchQueryRequest(
+      IndexName indexName,
+      SearchSourceBuilder sourceBuilder,
+      OpenSearchExprValueFactory factory,
+      List<String> includes,
+      TimeValue cursorKeepAlive,
+      String pitId,
+      RelNode pushedDownRelNodeTree,
+      boolean indexOptimized) {
     this.indexName = indexName;
     this.sourceBuilder = sourceBuilder;
     this.exprValueFactory = factory;
     this.includes = includes;
     this.cursorKeepAlive = cursorKeepAlive;
     this.pitId = pitId;
+    this.pushedDownRelNodeTree = pushedDownRelNodeTree;
+    this.client = null;
+    this.indexOptimized = indexOptimized;
   }
 
   /** true if the request is a count aggregation request. */
@@ -243,6 +310,13 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
     exprValueFactory =
         new OpenSearchExprValueFactory(
             index.getFieldOpenSearchTypes(), index.isFieldTypeTolerance());
+
+    client = index.getClient();
+    this.indexOptimized = client.isIndexOptimized(indexName.toString());
+    
+    // RelNode tree is not serialized/deserialized for now
+    // It is only used during the initial query execution
+    this.pushedDownRelNodeTree = null;
   }
 
   @Override
@@ -258,7 +332,9 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
         // get the value before set searchDone = true
         boolean isCountAggRequest = isCountAggRequest();
         searchDone = true;
-        sourceBuilder.queryPlanIR(convertToSubstraitAndSerialize(exprValueFactory));
+        if (indexOptimized) {
+          sourceBuilder.queryPlanIR(convertToSubstraitAndSerialize(pushedDownRelNodeTree));
+        }
         return new OpenSearchResponse(
             searchAction.apply(
                 new SearchRequest().indices(indexName.getIndexNames()).source(sourceBuilder)),
@@ -280,7 +356,9 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
               SearchHits.empty(), exprValueFactory, includes, isCountAggRequest());
     } else {
       this.sourceBuilder.pointInTimeBuilder(new PointInTimeBuilder(this.pitId));
-      sourceBuilder.queryPlanIR(convertToSubstraitAndSerialize(exprValueFactory));
+      if (indexOptimized) {
+        sourceBuilder.queryPlanIR(convertToSubstraitAndSerialize(pushedDownRelNodeTree));
+      }
       this.sourceBuilder.timeout(cursorKeepAlive);
       // check for search after
       if (searchAfter != null) {
@@ -381,10 +459,8 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
     }
   }
 
-    public static byte[] convertToSubstraitAndSerialize(OpenSearchExprValueFactory index) {
-        RelNode relNode = CalciteToolsHelper.OpenSearchRelRunners.getCurrentRelNode();
-        CalciteToolsHelper.OpenSearchRelRunners.clearCurrentRelNode();
-        LOGGER.info("Calcite Logical Plan before Conversion\n {}", RelOptUtil.toString(relNode));
+    public static byte[] convertToSubstraitAndSerialize(RelNode relNode) {
+        LOGGER.debug("Calcite Logical Plan before Conversion\n {}", RelOptUtil.toString(relNode));
 
         // Preprocess the Calcite plan
         relNode = preprocessRelNodes(relNode);
@@ -395,7 +471,7 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
         // Support to convert COUNT(DISTINCT) to APPROX_COUNT_DISTINCT for partial results
         relNode = convertCountDistinctToApprox(relNode);
 
-        LOGGER.info("Calcite Logical Plan after Conversion\n {}", RelOptUtil.toString(relNode));
+        LOGGER.debug("Calcite Logical Plan after Conversion\n {}", RelOptUtil.toString(relNode));
 
         long startTimeSubstrait = System.nanoTime();
         // Substrait conversion
@@ -434,14 +510,15 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
         // This enables serialization, storage, and cross-system communication
         PlanProtoConverter planProtoConverter = new PlanProtoConverter();
         io.substrait.proto.Plan substraitPlanProtoModified = planProtoConverter.toProto(modifiedPlan);
-        LOGGER.info("Time taken to convert to Substrait convert (ms) {}", (endTimeSubstraitConvert-startTimeSubstrait)/1000000);
-        LOGGER.info("Substrait Logical Plan \n {}", substraitPlanProtoModified.toString());
+        LOGGER.debug("Time taken to convert to Substrait convert (ms) {}", (endTimeSubstraitConvert-startTimeSubstrait)/1000000);
+        LOGGER.debug("Substrait Logical Plan \n {}", substraitPlanProtoModified.toString());
         return substraitPlanProtoModified.toByteArray();
     }
 
     private static SubstraitRelVisitor createVisitor(RelNode relNode) {
       //Mapping of Function names in Calcite to Substrait
         List<FunctionMappings.Sig> customSigs = List.of(
+                new FunctionMappings.Sig(SqlStdOperatorTable.MIN, "min"),
                 new FunctionMappings.Sig(PPLBuiltinOperators.EXTRACT, "date_part"),
                 new FunctionMappings.Sig(PPLBuiltinOperators.STRFTIME, "date_format"),
                 new FunctionMappings.Sig(PPLBuiltinOperators.DATE_FORMAT, "date_format"),
@@ -457,6 +534,9 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
                         if(isTimeStampUDT(relDataType)) {
                             TypeCreator creator = Type.withNullability(relDataType.isNullable());
                             return creator.precisionTimestamp(3);
+                        }
+                        if(isIpUDT(relDataType)) {
+                            return TypeCreator.NULLABLE.BINARY;
                         }
                         return null;
                     }
@@ -718,6 +798,15 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
         return false;
     }
 
+    private static boolean isIpUDT(RelDataType relDataType) {
+        if (relDataType.getClass().equals(ExprIPType.class)) {
+            ExprIPType exprIPType = (ExprIPType) relDataType;
+            return exprIPType.getUdt().equals(OpenSearchTypeFactory.ExprUDT.EXPR_IP);
+        }
+        return false;
+    }
+
+
     private static boolean isSpanFunction(RexCall rexCall) {
         return rexCall.getKind() == SqlKind.OTHER_FUNCTION
             && rexCall.getOperator().getName().equalsIgnoreCase(BuiltinFunctionName.SPAN.name());
@@ -784,7 +873,7 @@ public class OpenSearchQueryRequest implements OpenSearchRequest {
                     public RelNode visit(LogicalAggregate aggregate) {
                         boolean hasCount =
                                 aggregate.getAggCallList().stream()
-                                        .anyMatch(call -> call.getAggregation().getKind() == SqlKind.COUNT);
+                                        .anyMatch(call -> call.getAggregation().getKind() == SqlKind.COUNT && call.isDistinct() == false);
 
                         if (hasCount) {
                             return super.visit(aggregate);
